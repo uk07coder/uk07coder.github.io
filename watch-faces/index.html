@@ -1,0 +1,43 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Noise Apricot face replay (test tool)</title>
+<style>body{font-family:system-ui;margin:12px;background:#111;color:#eee}button,input{font-size:16px;margin:4px 0;padding:8px}
+#log{white-space:pre-wrap;font:12px monospace;background:#000;padding:8px;height:55vh;overflow:auto}</style></head>
+<body>
+<h3>Noise Apricot watch-face replay</h3>
+<p>1) Force-stop NoiseFit. 2) Pick a replay .txt. 3) Connect. 4) Run. Uses Web Bluetooth (Chrome/Edge, https).</p>
+<button id="l1">Load test 1: original face 692</button> <button id="l2">Load test 2: teal custom face</button><br>or pick a file: <input type="file" id="f" accept=".txt"><br>
+<button id="c">Connect watch</button> <button id="r" disabled>Run replay</button> <button id="s">Stop</button>
+<div id="st"></div><div id="log"></div>
+<script>
+const SVC='16186f00-0000-1000-8000-00807f9b34fb';
+const U=n=>`16186f0${n}-0000-1000-8000-00807f9b34fb`;
+// ATT value handles as seen in the HCI log -> characteristic index (same layout as Halo)
+const H2C={'21':1,'24':2,'27':3,'2a':4,'2d':5};
+let lines=[],ch={},queues={1:[],2:[],3:[],4:[],5:[]},waiters={},stop=false,dev;
+const log=m=>{const l=document.getElementById('log');l.textContent+=m+'\n';l.scrollTop=1e9};
+const hex=b=>[...new Uint8Array(b.buffer||b)].map(x=>x.toString(16).padStart(2,'0')).join('');
+const unhex=s=>new Uint8Array(s.match(/../g).map(x=>parseInt(x,16)));
+document.getElementById('f').onchange=async e=>{const t=await e.target.files[0].text();
+  lines=t.split('\n').map(l=>l.split('#')[0].trim()).filter(Boolean);log(`loaded ${lines.length} lines`)};
+function onNotify(i,ev){const v=hex(ev.target.value);if(waiters[i]){const w=waiters[i];delete waiters[i];w(v)}else queues[i].push(v)}
+function next(i,ms=8000){return new Promise((res,rej)=>{if(queues[i].length)return res(queues[i].shift());
+  const t=setTimeout(()=>{delete waiters[i];rej(new Error('timeout waiting notify on C'+i))},ms);waiters[i]=v=>{clearTimeout(t);res(v)}})}
+const ld=async u=>{const t=await (await fetch(u)).text();lines=t.split('\n').map(l=>l.split('#')[0].trim()).filter(Boolean);log(`loaded ${u}: ${lines.length} lines`)};
+document.getElementById('l1').onclick=()=>ld('replay_face692.txt');document.getElementById('l2').onclick=()=>ld('replay_blue_face692.txt');
+document.getElementById('c').onclick=async()=>{try{
+  dev=await navigator.bluetooth.requestDevice({filters:[{services:[SVC]}],optionalServices:[SVC]})
+   .catch(()=>navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[SVC]}));
+  const g=await dev.gatt.connect();const s=await g.getPrimaryService(SVC);
+  for(let i=1;i<=5;i++){ch[i]=await s.getCharacteristic(U(i));ch[i].addEventListener('characteristicvaluechanged',e=>onNotify(i,e));await ch[i].startNotifications()}
+  log('connected + notifications on C1..C5 ('+dev.name+')');document.getElementById('r').disabled=false}catch(e){log('ERR '+e)}};
+document.getElementById('s').onclick=()=>{stop=true;log('stop requested')};
+document.getElementById('r').onclick=async()=>{stop=false;for(const q in queues)queues[q].length=0;let n=0,t0=Date.now();
+  try{for(const l of lines){if(stop)throw new Error('stopped');const [op,h,data]=l.split(/\s+/);const i=H2C[h.toLowerCase()];
+    if(op==='W'){await ch[i].writeValueWithoutResponse(unhex(data));n++;if(n%50===0)document.getElementById('st').textContent=`${n} writes, ${((Date.now()-t0)/1000)|0}s`}
+    else if(op==='R'){const v=await next(i);const exp=data.toLowerCase();
+      if(v==='000001020000')throw new Error('watch answered BUSY/REJECT (000001020000) on C'+i);
+      if(exp.endsWith('*')?!v.startsWith(exp.slice(0,-1)):v!==exp)throw new Error(`unexpected on C${i}: got ${v} want ${exp}`)}}
+    log(`DONE: ${n} writes in ${((Date.now()-t0)/1000).toFixed(1)}s. Check the watch.`)}
+  catch(e){log('ABORT after '+n+' writes: '+e.message)}};
+</script></body></html>

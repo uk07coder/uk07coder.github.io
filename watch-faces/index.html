@@ -25,12 +25,28 @@ function next(i,ms=8000){return new Promise((res,rej)=>{if(queues[i].length)retu
   const t=setTimeout(()=>{delete waiters[i];rej(new Error('timeout waiting notify on C'+i))},ms);waiters[i]=v=>{clearTimeout(t);res(v)}})}
 const ld=async u=>{const t=await (await fetch(u)).text();lines=t.split('\n').map(l=>l.split('#')[0].trim()).filter(Boolean);log(`loaded ${u}: ${lines.length} lines`)};
 document.getElementById('l1').onclick=()=>ld('replay_face692.txt');document.getElementById('l2').onclick=()=>ld('replay_blue_face692.txt');
+const withTimeout=(p,ms,what)=>Promise.race([p,new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout: '+what)),ms))]);
+async function connectOnce(){
+  log('connecting GATT to '+dev.name+' ...');
+  const g=await withTimeout(dev.gatt.connect(),20000,'gatt.connect');
+  log('GATT connected, getting service ...');
+  const s=await withTimeout(g.getPrimaryService(SVC),10000,'getPrimaryService');
+  for(let i=1;i<=5;i++){
+    log('characteristic C'+i+' ...');
+    ch[i]=await withTimeout(s.getCharacteristic(U(i)),8000,'getCharacteristic C'+i);
+    ch[i].addEventListener('characteristicvaluechanged',e=>onNotify(i,e));
+    await withTimeout(ch[i].startNotifications(),8000,'startNotifications C'+i);
+  }
+}
 document.getElementById('c').onclick=async()=>{try{
-  dev=await navigator.bluetooth.requestDevice({filters:[{services:[SVC]}],optionalServices:[SVC]})
-   .catch(()=>navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[SVC]}));
-  const g=await dev.gatt.connect();const s=await g.getPrimaryService(SVC);
-  for(let i=1;i<=5;i++){ch[i]=await s.getCharacteristic(U(i));ch[i].addEventListener('characteristicvaluechanged',e=>onNotify(i,e));await ch[i].startNotifications()}
-  log('connected + notifications on C1..C5 ('+dev.name+')');document.getElementById('r').disabled=false}catch(e){log('ERR '+e)}};
+  log('opening device picker ...');
+  dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[SVC]});
+  log('picked: '+dev.name+' (id '+dev.id+')');
+  dev.addEventListener('gattserverdisconnected',()=>log('!! watch disconnected'));
+  for(let a=1;a<=3;a++){try{await connectOnce();break}catch(e){log('attempt '+a+' failed: '+e.message);try{dev.gatt.disconnect()}catch(_){}
+    if(a===3)throw e;await new Promise(r=>setTimeout(r,2000))}}
+  log('connected + notifications on C1..C5 ('+dev.name+')');document.getElementById('r').disabled=false}catch(e){log('ERR '+(e.name||'')+': '+e.message)}};
+if(!navigator.bluetooth)log('ERR this browser has no Web Bluetooth. Use Chrome on Android.');
 document.getElementById('s').onclick=()=>{stop=true;log('stop requested')};
 document.getElementById('r').onclick=async()=>{stop=false;for(const q in queues)queues[q].length=0;let n=0,t0=Date.now();
   try{for(const l of lines){if(stop)throw new Error('stopped');const [op,h,data]=l.split(/\s+/);const i=H2C[h.toLowerCase()];

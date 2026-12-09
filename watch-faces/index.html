@@ -1,59 +1,94 @@
 <!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Noise Apricot face replay (test tool)</title>
-<style>body{font-family:system-ui;margin:12px;background:#111;color:#eee}button,input{font-size:16px;margin:4px 0;padding:8px}
-#log{white-space:pre-wrap;font:12px monospace;background:#000;padding:8px;height:55vh;overflow:auto}</style></head>
+<title>Noise Apricot face replay v3 (test tool)</title>
+<style>body{font-family:system-ui;margin:12px;background:#111;color:#eee}button,input,select{font-size:16px;margin:4px 0;padding:8px}
+label{display:block;margin:2px 0}#log{white-space:pre-wrap;font:12px monospace;background:#000;padding:8px;height:50vh;overflow:auto}</style></head>
 <body>
-<h3>Noise Apricot watch-face replay</h3>
-<p>1) Force-stop NoiseFit. 2) Pick a replay .txt. 3) Connect. 4) Run. Uses Web Bluetooth (Chrome/Edge, https).</p>
-<button id="l1">Load test 1: original face 692</button> <button id="l2">Load test 2: teal custom face</button><br>or pick a file: <input type="file" id="f" accept=".txt"><br>
-<button id="c">Connect watch</button> <button id="r" disabled>Run replay</button> <button id="s">Stop</button>
+<h3>Noise Apricot watch-face replay <small>v3</small></h3>
+<p>1) Force-stop NoiseFit (and disable its background connection). 2) Load a replay or pick a file. 3) Connect. 4) Run. Chrome/Edge, https.<br>
+Keep the OS pairing as is; do not unpair the watch.</p>
+<button id="l1">Load test 1: original face 692</button> <button id="l2">Load test 2: teal custom face</button><br>
+or pick a file: <input type="file" id="f" accept=".txt"><br>
+<label>Enable-notify order:
+<select id="order"><option value="official" selected>official: AA03, then C1..C5 (as captured)</option><option value="apricot">only C1..C5 (v2 behaviour)</option></select></label>
+<label>Delay after GATT connect: <select id="delay"><option value="0">0 ms</option><option value="400" selected>400 ms</option><option value="1500">1500 ms</option></select></label>
+<label><input type="checkbox" id="prread"> read AA02/AA03 and 180A first (not done by the official app)</label>
+<label><input type="checkbox" id="force"> allow Run even if some channels failed</label>
+<button id="c">Connect watch</button> <button id="d">Disconnect</button> <button id="r" disabled>Run replay</button> <button id="s">Stop</button>
 <div id="st"></div><div id="log"></div>
 <script>
-const SVC='16186f00-0000-1000-8000-00807f9b34fb';
+const B='-0000-1000-8000-00805f9b34fb', SVC='16186f00-0000-1000-8000-00807f9b34fb';
 const U=n=>`16186f0${n}-0000-1000-8000-00807f9b34fb`;
-// ATT value handles as seen in the HCI log -> characteristic index (same layout as Halo)
+const AA01='0000aa01'+B, AA02='0000aa02'+B, AA03='0000aa03'+B, FFD0='0000ffd0'+B, DIS='0000180a'+B;
+// ATT value handles in the HCI capture -> characteristic index
 const H2C={'21':1,'24':2,'27':3,'2a':4,'2d':5};
-let lines=[],ch={},queues={1:[],2:[],3:[],4:[],5:[]},waiters={},stop=false,dev;
-const log=m=>{const l=document.getElementById('log');l.textContent+=m+'\n';l.scrollTop=1e9};
+let lines=[],ch={},queues={1:[],2:[],3:[],4:[],5:[]},waiters={},stop=false,dev=null,ok={},T0=Date.now();
+const $=id=>document.getElementById(id);
+const log=m=>{const l=$('log');l.textContent+=`[${((Date.now()-T0)/1000).toFixed(2)}] ${m}\n`;l.scrollTop=1e9};
+const err=e=>`${e&&e.name||'Error'}: ${e&&e.message||e}`;
 const hex=b=>[...new Uint8Array(b.buffer||b)].map(x=>x.toString(16).padStart(2,'0')).join('');
 const unhex=s=>new Uint8Array(s.match(/../g).map(x=>parseInt(x,16)));
-document.getElementById('f').onchange=async e=>{const t=await e.target.files[0].text();
-  lines=t.split('\n').map(l=>l.split('#')[0].trim()).filter(Boolean);log(`loaded ${lines.length} lines`)};
-function onNotify(i,ev){const v=hex(ev.target.value);if(waiters[i]){const w=waiters[i];delete waiters[i];w(v)}else queues[i].push(v)}
-function next(i,ms=8000){return new Promise((res,rej)=>{if(queues[i].length)return res(queues[i].shift());
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const withTimeout=(p,ms,what)=>Promise.race([p,new Promise((_,rej)=>setTimeout(()=>{const e=new Error('timeout after '+ms+'ms: '+what);e.name='TimeoutError';rej(e)},ms))]);
+const parse=t=>t.split('\n').map(l=>l.split('#')[0].trim()).filter(Boolean);
+$('f').onchange=async e=>{lines=parse(await e.target.files[0].text());log(`loaded file: ${lines.length} lines`)};
+const ld=async u=>{lines=parse(await (await fetch(u)).text());log(`loaded ${u}: ${lines.length} lines`)};
+$('l1').onclick=()=>ld('replay_face692.txt');$('l2').onclick=()=>ld('replay_blue_face692.txt');
+function onNotify(i,ev){const v=hex(ev.target.value);log(`<- notify C${i} ${v.length>40?v.slice(0,40)+'...':v} (${v.length/2} B)`);
+  if(waiters[i]){const w=waiters[i];delete waiters[i];w(v)}else queues[i].push(v)}
+function next(i,ms){return new Promise((res,rej)=>{if(queues[i].length)return res(queues[i].shift());
   const t=setTimeout(()=>{delete waiters[i];rej(new Error('timeout waiting notify on C'+i))},ms);waiters[i]=v=>{clearTimeout(t);res(v)}})}
-const ld=async u=>{const t=await (await fetch(u)).text();lines=t.split('\n').map(l=>l.split('#')[0].trim()).filter(Boolean);log(`loaded ${u}: ${lines.length} lines`)};
-document.getElementById('l1').onclick=()=>ld('replay_face692.txt');document.getElementById('l2').onclick=()=>ld('replay_blue_face692.txt');
-const withTimeout=(p,ms,what)=>Promise.race([p,new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout: '+what)),ms))]);
-async function connectOnce(){
+async function enable(name,c,ms=15000){const t=Date.now();log(`enable notify ${name} ...`);
+  try{await withTimeout(c.startNotifications(),ms,'startNotifications '+name);ok[name]=true;log(`  ${name}: OK in ${Date.now()-t} ms`)}
+  catch(e){ok[name]=false;log(`  ${name}: FAILED after ${Date.now()-t} ms -> ${err(e)}`)}}
+const props=c=>Object.keys(c.properties).filter(k=>c.properties[k]).join('|');
+async function connect(){
+  ok={};ch={};
   log('connecting GATT to '+dev.name+' ...');
   const g=await withTimeout(dev.gatt.connect(),20000,'gatt.connect');
-  log('GATT connected, getting service ...');
+  log('GATT connected');
+  const d=+$('delay').value;if(d){log(`waiting ${d} ms (official app starts ~0.3 s after connect; the watch itself sends the MTU request)`);await sleep(d)}
+  if(!dev.gatt.connected)throw new Error('watch disconnected during the delay');
+  log('getPrimaryService 16186f00 ...');
   const s=await withTimeout(g.getPrimaryService(SVC),10000,'getPrimaryService');
-  for(let i=1;i<=5;i++){
-    log('characteristic C'+i+' ...');
-    ch[i]=await withTimeout(s.getCharacteristic(U(i)),8000,'getCharacteristic C'+i);
-    ch[i].addEventListener('characteristicvaluechanged',e=>onNotify(i,e));
-    await withTimeout(ch[i].startNotifications(),8000,'startNotifications C'+i);
-  }
+  for(let i=1;i<=5;i++){ch[i]=await withTimeout(s.getCharacteristic(U(i)),8000,'getCharacteristic C'+i);
+    ch[i].addEventListener('characteristicvaluechanged',e=>onNotify(i,e));log(`  C${i} ${U(i).slice(0,8)} props: ${props(ch[i])}`)}
+  let aa=null,aa2=null,dis=null;
+  if($('order').value==='official'||$('prread').checked){
+    try{const sa=await withTimeout(g.getPrimaryService(AA01),8000,'getPrimaryService AA01');
+      aa=await sa.getCharacteristic(AA03);aa2=await sa.getCharacteristic(AA02);log(`  AA03 props: ${props(aa)}; AA02 props: ${props(aa2)}`);
+      aa.addEventListener('characteristicvaluechanged',e=>log('<- notify AA03 '+hex(e.target.value)))}
+    catch(e){log('AA01 service not usable: '+err(e))}}
+  if($('prread').checked){
+    for(const [n,c] of [['AA03',aa],['AA02',aa2]]){if(!c)continue;try{const v=await withTimeout(c.readValue(),8000,'read '+n);log(`  read ${n} = ${hex(v)}`)}catch(e){log(`  read ${n} failed: ${err(e)}`)}}
+    try{const sd=await g.getPrimaryService(DIS);for(const ch2 of await sd.getCharacteristics()){try{const v=await withTimeout(ch2.readValue(),5000,'read 180A');log(`  read 180A ${ch2.uuid.slice(4,8)} = ${hex(v)}`)}catch(e){log(`  read 180A ${ch2.uuid.slice(4,8)} failed: ${err(e)}`)}}}catch(e){log('180A not usable: '+err(e))}}
+  if($('order').value==='official'&&aa)await enable('AA03',aa);
+  for(let i=1;i<=5;i++){if(!dev.gatt.connected){log('watch disconnected, stopping');break}await enable('C'+i,ch[i])}
+  const good=Object.keys(ok).filter(k=>ok[k]),bad=Object.keys(ok).filter(k=>!ok[k]);
+  log(`SUMMARY notifications ok: [${good.join(',')}] failed: [${bad.join(',')}]`);
+  const need=['C1','C2','C4'].every(k=>ok[k]);
+  if(need||$('force').checked){$('r').disabled=false;log(need?'ready: C1,C2,C4 are enabled':'Run enabled by override')}
+  else log('Run stays disabled (needs C1,C2,C4). Tick "allow Run" to try anyway. Link is left open, not disconnected.');
 }
-document.getElementById('c').onclick=async()=>{try{
+$('c').onclick=async()=>{try{
   log('opening device picker ...');
-  dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[SVC]});
+  dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[SVC,AA01,FFD0,DIS]});
   log('picked: '+dev.name+' (id '+dev.id+')');
-  dev.addEventListener('gattserverdisconnected',()=>log('!! watch disconnected'));
-  for(let a=1;a<=3;a++){try{await connectOnce();break}catch(e){log('attempt '+a+' failed: '+e.message);try{dev.gatt.disconnect()}catch(_){}
-    if(a===3)throw e;await new Promise(r=>setTimeout(r,2000))}}
-  log('connected + notifications on C1..C5 ('+dev.name+')');document.getElementById('r').disabled=false}catch(e){log('ERR '+(e.name||'')+': '+e.message)}};
+  dev.addEventListener('gattserverdisconnected',()=>{log('!! watch disconnected');$('r').disabled=true});
+  await connect()}catch(e){log('ERR '+err(e))}};
+$('d').onclick=()=>{try{dev&&dev.gatt.disconnect();log('disconnect requested')}catch(e){log('ERR '+err(e))}};
 if(!navigator.bluetooth)log('ERR this browser has no Web Bluetooth. Use Chrome on Android.');
-document.getElementById('s').onclick=()=>{stop=true;log('stop requested')};
-document.getElementById('r').onclick=async()=>{stop=false;for(const q in queues)queues[q].length=0;let n=0,t0=Date.now();
+$('s').onclick=()=>{stop=true;log('stop requested')};
+$('r').onclick=async()=>{stop=false;for(const q in queues)queues[q].length=0;let n=0,t0=Date.now(),first=true;
   try{for(const l of lines){if(stop)throw new Error('stopped');const [op,h,data]=l.split(/\s+/);const i=H2C[h.toLowerCase()];
-    if(op==='W'){await ch[i].writeValueWithoutResponse(unhex(data));n++;if(n%50===0)document.getElementById('st').textContent=`${n} writes, ${((Date.now()-t0)/1000)|0}s`}
-    else if(op==='R'){const v=await next(i);const exp=data.toLowerCase();
+    if(op==='W'){const v=unhex(data);
+      try{await ch[i].writeValueWithoutResponse(v)}
+      catch(e){throw new Error(`write #${n+1} (${v.length} B to C${i}) failed: ${err(e)}`+(v.length>=150?' -- the watch needs full 177 B writes; Chrome\'s negotiated MTU is probably < 180':''))}
+      if(first&&v.length>=150){log(`first ${v.length} B write accepted by Chrome (MTU >= ${v.length+3})`);first=false}
+      n++;if(n%50===0)$('st').textContent=`${n} writes, ${((Date.now()-t0)/1000)|0}s`}
+    else if(op==='R'){const v=await next(i,n<12?20000:8000);const exp=data.toLowerCase();
       if(v==='000001020000')throw new Error('watch answered BUSY/REJECT (000001020000) on C'+i);
       if(exp.endsWith('*')?!v.startsWith(exp.slice(0,-1)):v!==exp)throw new Error(`unexpected on C${i}: got ${v} want ${exp}`)}}
     log(`DONE: ${n} writes in ${((Date.now()-t0)/1000).toFixed(1)}s. Check the watch.`)}
-  catch(e){log('ABORT after '+n+' writes: '+e.message)}};
+  catch(e){log('ABORT after '+n+' writes: '+err(e))}};
 </script></body></html>
